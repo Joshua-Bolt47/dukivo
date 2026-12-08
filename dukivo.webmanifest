@@ -1,0 +1,23 @@
+{
+  "name": "Dukivo - Business Dashboard",
+  "short_name": "Dukivo",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F1F3F6",
+  "theme_color": "#101F35",
+  "icons": [
+    {
+      "src": "./dukivo-icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "./dukivo-icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    }
+  ]
+}
