@@ -2742,7 +2742,7 @@
     </div>
 
     <footer class="footer">
-        Dukivo © 2026. Built for smarter business decisions.
+        Dukivo © 2027. Built for smarter business decisions.
         <br>
         Dukivo - your business, in one place.
     </footer>
@@ -3140,7 +3140,7 @@
             "table.unitsPurchased": { en: "Units purchased", sw: "Idadi iliyonunuliwa" },
             "reports.recentCustomerActivity": { en: "Recent Customer Activity", sw: "Shughuli za Hivi Karibuni za Wateja" },
             "reports.customerSnapshot": { en: "Customer snapshot", sw: "Jina la mteja lililohifadhiwa" },
-            "app.footer1": { en: "Dukivo © 2026. Built for smarter business decisions.", sw: "Dukivo © 2026. Imeundwa kusaidia maamuzi bora ya biashara." },
+            "app.footer1": { en: "Dukivo © 2027. Built for smarter business decisions.", sw: "Dukivo © 2027. Imeundwa kusaidia maamuzi bora ya biashara." },
             "app.footer2": { en: "Dukivo - your business, in one place.", sw: "Dukivo - biashara yako, sehemu moja." },
             "common.add": { en: "Add", sw: "Ongeza" },
             "common.save": { en: "Save", sw: "Hifadhi" },
@@ -4832,9 +4832,30 @@
             }
         }
 
+        function restoreStorageValueAndVerify(key, value) {
+            let restorationFailed = false;
+            try {
+                restoreStorageValue(key, value);
+            } catch (error) {
+                restorationFailed = true;
+            }
+
+            let restoredValueMatches = false;
+            try {
+                restoredValueMatches = localStorage.getItem(key) === value;
+            } catch (error) {
+                return false;
+            }
+            return !restorationFailed && restoredValueMatches;
+        }
+
         function saveSaleAndStock(updatedProducts, updatedSales) {
             let previousProducts;
             let previousSales;
+            let serializedProducts;
+            let serializedSales;
+            let snapshotsObtained = false;
+            let storageWritesStarted = false;
 
             if (salesStorageReadError || productsStorageReadError) {
                 setSaleMessage("Sales or product data could not be read. Changes were not saved to protect existing records.", true);
@@ -4844,43 +4865,65 @@
             try {
                 previousProducts = localStorage.getItem(STORAGE_KEY);
                 previousSales = localStorage.getItem(SALES_STORAGE_KEY);
+                snapshotsObtained = true;
                 if (!storedListMatchesCurrent(STORAGE_KEY, products) ||
                     !storedListMatchesCurrent(SALES_STORAGE_KEY, sales)) {
                     setSaleMessage("Product or sales data changed in another tab. Reload this page before making further changes.", true);
                     return false;
                 }
 
-                localStorage.setItem(STORAGE_KEY, JSON.stringify(updatedProducts));
-                localStorage.setItem(SALES_STORAGE_KEY, JSON.stringify(updatedSales));
-                products = updatedProducts;
-                sales = updatedSales;
-                renderDataIntegrityWarning();
-                return true;
+                serializedProducts = JSON.stringify(updatedProducts);
+                serializedSales = JSON.stringify(updatedSales);
+
+                storageWritesStarted = true;
+                localStorage.setItem(STORAGE_KEY, serializedProducts);
+                if (localStorage.getItem(STORAGE_KEY) !== serializedProducts) {
+                    throw new Error("Updated product data could not be verified.");
+                }
+
+                localStorage.setItem(SALES_STORAGE_KEY, serializedSales);
+                if (localStorage.getItem(SALES_STORAGE_KEY) !== serializedSales) {
+                    throw new Error("Updated sales data could not be verified.");
+                }
             } catch (error) {
                 let rollbackFailed = false;
-                try {
-                    if (previousProducts !== undefined) {
-                        restoreStorageValue(STORAGE_KEY, previousProducts);
-                    }
-                } catch (rollbackError) {
-                    rollbackFailed = true;
+                if (storageWritesStarted && snapshotsObtained) {
+                    const productsRestored = restoreStorageValueAndVerify(STORAGE_KEY, previousProducts);
+                    const salesRestored = restoreStorageValueAndVerify(SALES_STORAGE_KEY, previousSales);
+                    rollbackFailed = !productsRestored || !salesRestored;
                 }
-                try {
-                    if (previousSales !== undefined) {
-                        restoreStorageValue(SALES_STORAGE_KEY, previousSales);
+
+                if (rollbackFailed) {
+                    productsStorageReadError = true;
+                    salesStorageReadError = true;
+                    try {
+                        renderDataIntegrityWarning();
+                    } catch (warningError) {
+                        console.error("Dukivo could not display the product and sales data-integrity warning.", warningError);
                     }
-                } catch (rollbackError) {
-                    rollbackFailed = true;
                 }
 
                 setSaleMessage(
                     rollbackFailed
                         ? "Saving failed and the browser could not fully restore the previous data. Please check the saved products and sales before trying again."
-                        : "The sale could not be saved. Stock was not changed; check browser storage and try again.",
+                        : !snapshotsObtained
+                            ? "The previous product and sales data could not be read. No changes were saved; check browser storage and try again."
+                            : !storageWritesStarted
+                                ? "The sale could not be saved. No storage writes were started; stock was not changed. Check browser storage and try again."
+                                : "The sale could not be saved. Stock was not changed; check browser storage and try again.",
                     false
                 );
                 return false;
             }
+
+            products = updatedProducts;
+            sales = updatedSales;
+            try {
+                renderDataIntegrityWarning();
+            } catch (warningError) {
+                console.error("Dukivo could not display the data-integrity warning.", warningError);
+            }
+            return true;
         }
 
         saleForm.addEventListener("submit", function (event) {
@@ -8837,28 +8880,23 @@
                 let rollbackFailed = false;
                 BUSINESS_STORAGE_ENTRIES.forEach(function (entry) {
                     try {
-                        restoreStorageValue(entry.key, previousValues[entry.key]);
+                        if (!restoreStorageValueAndVerify(entry.key, previousValues[entry.key])) {
+                            rollbackFailed = true;
+                        }
                     } catch (rollbackError) {
                         rollbackFailed = true;
                     }
                 });
-                if (!rollbackFailed) {
-                    try {
-                        BUSINESS_STORAGE_ENTRIES.forEach(function (entry) {
-                            if (localStorage.getItem(entry.key) !== previousValues[entry.key]) {
-                                rollbackFailed = true;
-                            }
-                        });
-                    } catch (rollbackError) {
-                        rollbackFailed = true;
-                    }
-                }
                 if (rollbackFailed) {
                     productsStorageReadError = true;
                     salesStorageReadError = true;
                     expensesStorageReadError = true;
                     customersStorageReadError = true;
-                    renderDataIntegrityWarning();
+                    try {
+                        renderDataIntegrityWarning();
+                    } catch (warningError) {
+                        console.error("Dukivo could not display the business data-integrity warning.", warningError);
+                    }
                     return { success: false, errorKey: "backup.rollbackFailure" };
                 }
                 return { success: false, errorKey: "backup.restoreFailure" };
