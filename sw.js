@@ -1,5 +1,5 @@
 const CACHE_PREFIX = "dukivo-app-shell-";
-const CACHE_NAME = CACHE_PREFIX + "v2";
+const CACHE_NAME = CACHE_PREFIX + "v3";
 const APP_SHELL_ASSETS = [
     "./index.html",
     "./dukivo.webmanifest",
@@ -56,6 +56,23 @@ self.addEventListener("fetch", function (event) {
 
     event.respondWith((async function () {
         const cache = await caches.open(CACHE_NAME);
+
+        if (request.mode === "navigate") {
+            try {
+                const networkResponse = await fetch(request);
+                if (networkResponse && networkResponse.ok) {
+                    await cache.put(getScopedUrl("./index.html"), networkResponse.clone());
+                }
+                return networkResponse;
+            } catch (error) {
+                const offlinePage = await cache.match(getScopedUrl("./index.html"));
+                if (offlinePage) {
+                    return offlinePage;
+                }
+                throw error;
+            }
+        }
+
         const cachedResponse = await cache.match(request);
         if (cachedResponse) {
             return cachedResponse;
@@ -64,12 +81,6 @@ self.addEventListener("fetch", function (event) {
         try {
             return await fetch(request);
         } catch (error) {
-            if (request.mode === "navigate") {
-                const offlinePage = await cache.match(getScopedUrl("./index.html"));
-                if (offlinePage) {
-                    return offlinePage;
-                }
-            }
             throw error;
         }
     })());
