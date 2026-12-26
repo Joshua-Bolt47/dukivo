@@ -83,6 +83,18 @@
             font-size: 14px;
         }
 
+        .app-version-badge {
+            display: inline-block;
+            margin-left: 8px;
+            border: 1px solid rgba(255, 255, 255, 0.18);
+            border-radius: 999px;
+            padding: 3px 8px;
+            color: #C9D4E0;
+            font-size: 11px;
+            line-height: 1.2;
+            vertical-align: middle;
+        }
+
         .language-switcher {
             display: inline-flex;
             align-items: center;
@@ -539,6 +551,41 @@
             padding: 20px;
             color: #8491A0;
             font-size: 13px;
+        }
+
+        .update-notice {
+            position: fixed;
+            right: 18px;
+            bottom: 18px;
+            z-index: 1000;
+            max-width: min(360px, calc(100vw - 36px));
+            display: flex;
+            align-items: center;
+            gap: 12px;
+            padding: 10px 12px;
+            border: 1px solid #CBD5E1;
+            border-radius: 10px;
+            background: #FFFFFF;
+            box-shadow: 0 8px 24px rgba(16, 31, 53, 0.16);
+            color: #14243A;
+            font-size: 13px;
+        }
+
+        .update-notice button {
+            flex: 0 0 auto;
+            border: 0;
+            border-radius: 7px;
+            padding: 8px 10px;
+            background: #20B99B;
+            color: #101F35;
+            font: inherit;
+            font-weight: 700;
+            cursor: pointer;
+        }
+
+        .update-notice button:disabled {
+            cursor: default;
+            opacity: 0.65;
         }
 
         .view-hidden {
@@ -2580,7 +2627,10 @@
                 <button type="button" data-language="sw" aria-pressed="false" title="Kiswahili">SW</button>
             </div>
             <p id="languagePreferenceStatus" class="language-preference-status view-hidden" role="status" aria-live="polite"></p>
-            <div class="topbar-label">BUSINESS DASHBOARD</div>
+            <div class="topbar-label">
+                BUSINESS DASHBOARD
+                <span id="appVersionIndicator" class="app-version-badge" title="Dukivo app version">v1.0.1</span>
+            </div>
         </div>
     </header>
 
@@ -3885,6 +3935,11 @@
         Dukivo - your business, in one place.
     </footer>
 
+    <aside id="dukivoUpdateNotice" class="update-notice view-hidden" role="status" aria-live="polite">
+        <span id="dukivoUpdateText">A Dukivo update is ready.</span>
+        <button id="dukivoUpdateButton" type="button">Update now</button>
+    </aside>
+
     <script>
         const STORAGE_KEY = "dukivo.products";
         const SALES_STORAGE_KEY = "dukivo.sales";
@@ -3942,6 +3997,7 @@
             "settings.address": { en: "Business address", sw: "Anwani ya biashara" },
             "settings.saveProfile": { en: "Save profile", sw: "Hifadhi wasifu" },
             "settings.profileSaved": { en: "Business profile saved.", sw: "Wasifu wa biashara umehifadhiwa." },
+            "settings.profileSaveFailed": { en: "Business profile could not be saved. Please try again.", sw: "Wasifu wa biashara haukuweza kuhifadhiwa. Tafadhali jaribu tena." },
             "settings.preferences": { en: "Preferences", sw: "Mapendeleo" },
             "settings.language": { en: "Language", sw: "Lugha" },
             "settings.appearance": { en: "Appearance", sw: "Mwonekano" },
@@ -5516,12 +5572,17 @@
             dukivoSettings = Object.assign({}, dukivoSettings, patch || {});
             try {
                 localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(dukivoSettings));
+                if (localStorage.getItem(SETTINGS_STORAGE_KEY) !== JSON.stringify(dukivoSettings)) {
+                    throw new Error("Saved settings could not be verified.");
+                }
             } catch (error) {
                 console.error("Dukivo could not save settings.", error);
+                return false;
             }
             applySettingsAppearance();
             applyNotificationPreferences();
             refreshSettingsView();
+            return true;
         }
 
         function applySettingsAppearance() {
@@ -5581,13 +5642,20 @@
         if (businessProfileForm) {
             businessProfileForm.addEventListener("submit", function (event) {
                 event.preventDefault();
-                saveSettings({
+                const saved = saveSettings({
                     businessName: document.getElementById("settingBusinessName").value.trim(),
                     ownerName: document.getElementById("settingOwnerName").value.trim(),
                     phone: document.getElementById("settingPhone").value.trim(),
                     address: document.getElementById("settingAddress").value.trim()
                 });
-                setLocalizedTemplate(document.getElementById("businessProfileStatus"), "settings.profileSaved");
+                if (saved) {
+                    setLocalizedTemplate(document.getElementById("businessProfileStatus"), "settings.profileSaved");
+                    document.dispatchEvent(new CustomEvent("dukivo:update-save-success", {
+                        detail: { formId: "businessProfileForm" }
+                    }));
+                } else {
+                    setLocalizedTemplate(document.getElementById("businessProfileStatus"), "settings.profileSaveFailed");
+                }
             });
         }
 
@@ -10538,11 +10606,512 @@
         });
     </script>
     <script>
-        if (window.isSecureContext && "serviceWorker" in navigator) {
-            navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" }).catch(function (error) {
-                console.error("Service worker registration failed:", error);
+        (function () {
+            const DUKIVO_APP_VERSION = "1.0.1";
+            const UPDATE_CHECK_INTERVAL_MS = 30 * 60 * 1000;
+            const PEER_STATE_INTERVAL_MS = 15 * 1000;
+            const PEER_STATE_TIMEOUT_MS = 45 * 1000;
+            const PEER_DISCOVERY_MS = 3000;
+            const RELOAD_GUARD_MS = 10 * 60 * 1000;
+            const RELOAD_GUARD_KEY = "dukivo.update-reloaded";
+            const TAB_ID = "tab-" + Date.now() + "-" + Math.random().toString(36).slice(2);
+
+            const updateNotice = document.getElementById("dukivoUpdateNotice");
+            const updateText = document.getElementById("dukivoUpdateText");
+            const updateButton = document.getElementById("dukivoUpdateButton");
+            const versionIndicator = document.getElementById("appVersionIndicator");
+            const dirtyForms = new Set();
+            const formBaselines = new Map();
+            const peerStates = new Map();
+            let saveInProgress = false;
+            let saveInProgressTimer = null;
+            let updateAvailable = false;
+            let reloadTimer = null;
+            let channel = null;
+            let coordinationUnavailable = false;
+            let discoveryComplete = false;
+            let discoveryTimer = null;
+            let reloadGuardActive = false;
+            const hadController = Boolean(navigator.serviceWorker && navigator.serviceWorker.controller);
+            const trackedFormIds = [
+                "productForm",
+                "saleForm",
+                "expenseForm",
+                "customerForm",
+                "businessProfileForm"
+            ];
+
+            versionIndicator.textContent = "v" + DUKIVO_APP_VERSION;
+            versionIndicator.title = "Dukivo " + DUKIVO_APP_VERSION;
+
+            try {
+                const guard = JSON.parse(sessionStorage.getItem(RELOAD_GUARD_KEY) || "null");
+                if (guard && guard.version === DUKIVO_APP_VERSION &&
+                    typeof guard.at === "number" &&
+                    Date.now() - guard.at < RELOAD_GUARD_MS) {
+                    reloadGuardActive = true;
+                    const remainingMs = RELOAD_GUARD_MS - (Date.now() - guard.at);
+                    window.setTimeout(function () {
+                        reloadGuardActive = false;
+                        try {
+                            sessionStorage.removeItem(RELOAD_GUARD_KEY);
+                        } catch (error) {
+                            // The guard may already be unavailable.
+                        }
+                        scheduleSafeReload();
+                    }, remainingMs);
+                } else {
+                    sessionStorage.removeItem(RELOAD_GUARD_KEY);
+                }
+            } catch (error) {
+                sessionStorage.removeItem(RELOAD_GUARD_KEY);
+            }
+
+            if ("BroadcastChannel" in window) {
+                try {
+                    channel = new BroadcastChannel("dukivo-app-update");
+                    channel.addEventListener("message", function (event) {
+                        const message = event.data;
+                        if (!message || typeof message !== "object") {
+                            return;
+                        }
+                        if (message.type === "peer-query" && message.tabId !== TAB_ID) {
+                            publishPeerState();
+                        }
+                        if (message.type === "peer-state" && message.tabId !== TAB_ID) {
+                            peerStates.set(message.tabId, {
+                                safe: Boolean(message.safe),
+                                at: Date.now()
+                            });
+                            scheduleSafeReload();
+                        }
+                        if (message.type === "update-ready" && message.tabId !== TAB_ID) {
+                            updateAvailable = true;
+                            showUpdateNotice();
+                            scheduleSafeReload();
+                        }
+                    });
+                } catch (error) {
+                    channel = null;
+                    coordinationUnavailable = true;
+                }
+            } else {
+                coordinationUnavailable = true;
+            }
+
+            function isEditingOrEnteringData() {
+                const visibleCancelButtons = [
+                    "cancelEdit",
+                    "cancelSaleEdit",
+                    "cancelExpenseEdit"
+                ].some(function (id) {
+                    const button = document.getElementById(id);
+                    return button && !button.classList.contains("view-hidden");
+                });
+                const customerFormPanel = document.getElementById("customerFormPanel");
+                const customerFormOpen = customerFormPanel &&
+                    !customerFormPanel.classList.contains("view-hidden");
+                const backupFileInput = document.getElementById("backupFileInput");
+                const backupFileSelected = backupFileInput &&
+                    backupFileInput.files &&
+                    backupFileInput.files.length > 0;
+
+                const activeElement = document.activeElement;
+                const typingInField = activeElement &&
+                    !activeElement.closest("#reportsFilterForm") &&
+                    (
+                        activeElement.matches("input, textarea, select") ||
+                        activeElement.isContentEditable
+                    );
+
+                return saveInProgress ||
+                    dirtyForms.size > 0 ||
+                    visibleCancelButtons ||
+                    customerFormOpen ||
+                    backupFileSelected ||
+                    typingInField ||
+                    Boolean(document.querySelector("dialog[open]"));
+            }
+
+            function getSafeState() {
+                const localSafe = document.visibilityState === "visible" &&
+                    !isEditingOrEnteringData();
+                return localSafe;
+            }
+
+            function publishPeerState() {
+                if (!channel) {
+                    return;
+                }
+                try {
+                    channel.postMessage({
+                        type: "peer-state",
+                        tabId: TAB_ID,
+                        safe: getSafeState()
+                    });
+                } catch (error) {
+                    console.error("Dukivo could not share update state with another tab.", error);
+                }
+            }
+
+            function peersAreSafe() {
+                if (coordinationUnavailable || !channel) {
+                    return false;
+                }
+                if (!discoveryComplete) {
+                    return false;
+                }
+                const now = Date.now();
+                let unsafePeer = false;
+                peerStates.forEach(function (state, tabId) {
+                    if (now - state.at > PEER_STATE_TIMEOUT_MS) {
+                        unsafePeer = true;
+                        return;
+                    }
+                    if (!state.safe) {
+                        unsafePeer = true;
+                    }
+                });
+                return !unsafePeer;
+            }
+
+            function showUpdateNotice() {
+                updateNotice.classList.remove("view-hidden");
+                if (coordinationUnavailable) {
+                    updateText.textContent = "Update ready — automatic reload is paused in this browser.";
+                    updateButton.disabled = true;
+                } else if (reloadGuardActive) {
+                    updateText.textContent = "Updated to this release. Update reload is guarded.";
+                    updateButton.disabled = true;
+                } else if (isEditingOrEnteringData()) {
+                    updateText.textContent = "Update ready — it will install after you finish your work.";
+                } else {
+                    updateText.textContent = "A Dukivo update is ready.";
+                    updateButton.disabled = false;
+                }
+            }
+
+            function performReload() {
+                if (!updateAvailable || isEditingOrEnteringData() ||
+                    coordinationUnavailable || reloadGuardActive) {
+                    return;
+                }
+                publishPeerState();
+                if (!peersAreSafe()) {
+                    showUpdateNotice();
+                    return;
+                }
+                try {
+                    sessionStorage.setItem(RELOAD_GUARD_KEY, JSON.stringify({
+                        version: DUKIVO_APP_VERSION,
+                        at: Date.now()
+                    }));
+                    reloadGuardActive = true;
+                    window.setTimeout(function () {
+                        reloadGuardActive = false;
+                        try {
+                            sessionStorage.removeItem(RELOAD_GUARD_KEY);
+                        } catch (error) {
+                            // The guard may already be unavailable.
+                        }
+                        scheduleSafeReload();
+                    }, RELOAD_GUARD_MS);
+                } catch (error) {
+                    showUpdateNotice();
+                    return;
+                }
+                window.location.reload();
+            }
+
+            function probePeerStates() {
+                if (coordinationUnavailable || !channel) {
+                    discoveryComplete = false;
+                    return;
+                }
+                discoveryComplete = false;
+                if (discoveryTimer) {
+                    window.clearTimeout(discoveryTimer);
+                }
+                try {
+                    channel.postMessage({
+                        type: "peer-query",
+                        tabId: TAB_ID
+                    });
+                } catch (error) {
+                    coordinationUnavailable = true;
+                    showUpdateNotice();
+                    return;
+                }
+                discoveryTimer = window.setTimeout(function () {
+                    discoveryComplete = true;
+                    discoveryTimer = null;
+                    scheduleSafeReload();
+                }, PEER_DISCOVERY_MS);
+            }
+
+            function scheduleSafeReload() {
+                if (!updateAvailable) {
+                    return;
+                }
+                showUpdateNotice();
+                if (coordinationUnavailable || reloadGuardActive) {
+                    return;
+                }
+                if (!discoveryComplete) {
+                    probePeerStates();
+                }
+                if (reloadTimer) {
+                    window.clearTimeout(reloadTimer);
+                }
+                reloadTimer = window.setTimeout(function () {
+                    reloadTimer = null;
+                    if (discoveryComplete && getSafeState()) {
+                        performReload();
+                    } else {
+                        showUpdateNotice();
+                    }
+                }, PEER_DISCOVERY_MS + 1800);
+            }
+
+            function getFormValueSnapshot(form) {
+                const values = [];
+                form.querySelectorAll("input, textarea, select").forEach(function (field) {
+                    if (field.disabled) {
+                        return;
+                    }
+                    if (field.type === "checkbox" || field.type === "radio") {
+                        values.push((field.id || field.name || "") + ":" + field.checked);
+                    } else {
+                        values.push((field.id || field.name || "") + ":" + String(field.value));
+                    }
+                });
+                return JSON.stringify(values);
+            }
+
+            function setFormBaseline(form) {
+                formBaselines.set(form.id, getFormValueSnapshot(form));
+            }
+
+            function refreshTrackedFormDirtyState(form) {
+                if (!trackedFormIds.includes(form.id)) {
+                    return;
+                }
+                if (!formBaselines.has(form.id)) {
+                    setFormBaseline(form);
+                }
+                if (getFormValueSnapshot(form) === formBaselines.get(form.id)) {
+                    dirtyForms.delete(form);
+                } else {
+                    dirtyForms.add(form);
+                }
+                publishPeerState();
+                scheduleSafeReload();
+            }
+
+            trackedFormIds.forEach(function (formId) {
+                const form = document.getElementById(formId);
+                if (!form) {
+                    return;
+                }
+                setFormBaseline(form);
+                form.addEventListener("input", function () {
+                    refreshTrackedFormDirtyState(form);
+                });
+                form.addEventListener("change", function () {
+                    refreshTrackedFormDirtyState(form);
+                });
+                form.addEventListener("reset", function () {
+                    window.setTimeout(function () {
+                        dirtyForms.delete(form);
+                        setFormBaseline(form);
+                        publishPeerState();
+                        scheduleSafeReload();
+                    }, 0);
+                });
+                form.addEventListener("submit", function () {
+                    saveInProgress = true;
+                    publishPeerState();
+                    if (saveInProgressTimer) {
+                        window.clearTimeout(saveInProgressTimer);
+                    }
+                    saveInProgressTimer = window.setTimeout(function () {
+                        saveInProgress = false;
+                        saveInProgressTimer = null;
+                        publishPeerState();
+                        scheduleSafeReload();
+                    }, 300);
+                });
             });
-        }
+
+            document.addEventListener("dukivo:update-save-success", function (event) {
+                const formId = event.detail && event.detail.formId;
+                if (!formId) {
+                    return;
+                }
+                const form = document.getElementById(formId);
+                if (!form) {
+                    return;
+                }
+                dirtyForms.delete(form);
+                setFormBaseline(form);
+                publishPeerState();
+                scheduleSafeReload();
+            });
+
+            if ("MutationObserver" in window) {
+                const editObserver = new MutationObserver(function () {
+                    [
+                        "productForm",
+                        "saleForm",
+                        "expenseForm",
+                        "customerForm"
+                    ].forEach(function (formId) {
+                        const form = document.getElementById(formId);
+                        if (!form) {
+                            return;
+                        }
+                        const cancelButtonByForm = {
+                            productForm: "cancelEdit",
+                            saleForm: "cancelSaleEdit",
+                            expenseForm: "cancelExpenseEdit"
+                        };
+                        const cancelButtonId = cancelButtonByForm[formId];
+                        const cancelButton = cancelButtonId
+                            ? document.getElementById(cancelButtonId)
+                            : null;
+                        const cancelButtonVisible = cancelButton &&
+                            !cancelButton.classList.contains("view-hidden");
+                        if (formId === "customerForm") {
+                            const panel = document.getElementById("customerFormPanel");
+                            if (panel && !panel.classList.contains("view-hidden")) {
+                                window.setTimeout(function () {
+                                    dirtyForms.delete(form);
+                                    setFormBaseline(form);
+                                }, 0);
+                            }
+                        } else if (cancelButtonVisible) {
+                            window.setTimeout(function () {
+                                dirtyForms.delete(form);
+                                setFormBaseline(form);
+                                publishPeerState();
+                            }, 0);
+                        }
+                    });
+                });
+                editObserver.observe(document.body, {
+                    subtree: true,
+                    attributes: true,
+                    attributeFilter: ["class"]
+                });
+            }
+
+            document.addEventListener("focusin", publishPeerState);
+            document.addEventListener("focusout", function () {
+                window.setTimeout(publishPeerState, 0);
+                window.setTimeout(scheduleSafeReload, 0);
+            });
+
+            updateButton.addEventListener("click", function () {
+                if (coordinationUnavailable) {
+                    updateText.textContent = "Update ready — automatic reload is paused in this browser.";
+                    return;
+                }
+                if (reloadGuardActive) {
+                    updateText.textContent = "Updated to this release. Update reload is guarded.";
+                    return;
+                }
+                if (isEditingOrEnteringData()) {
+                    updateText.textContent = "Update ready — it will install after you finish your work.";
+                    return;
+                }
+                publishPeerState();
+                performReload();
+            });
+
+            if (window.isSecureContext && "serviceWorker" in navigator) {
+                let registration = null;
+                let lastUpdateAttempt = 0;
+
+                async function checkForUpdate(reason) {
+                    if (!navigator.onLine || !registration) {
+                        return;
+                    }
+                    const now = Date.now();
+                    if (reason === "periodic" && now - lastUpdateAttempt < UPDATE_CHECK_INTERVAL_MS) {
+                        return;
+                    }
+                    lastUpdateAttempt = now;
+                    try {
+                        await registration.update();
+                        if (hadController && registration.waiting) {
+                            updateAvailable = true;
+                            showUpdateNotice();
+                            scheduleSafeReload();
+                        }
+                    } catch (error) {
+                        console.error("Dukivo update check failed; continuing offline-safe operation.", error);
+                    }
+                }
+
+                navigator.serviceWorker.register("./sw.js", { updateViaCache: "none" })
+                    .then(function (registeredWorker) {
+                        registration = registeredWorker;
+                        checkForUpdate("startup");
+
+                        registeredWorker.addEventListener("updatefound", function () {
+                            const installingWorker = registeredWorker.installing;
+                            if (!installingWorker) {
+                                return;
+                            }
+                            installingWorker.addEventListener("statechange", function () {
+                                if (installingWorker.state === "installed" && hadController) {
+                                    updateAvailable = true;
+                                    showUpdateNotice();
+                                    if (channel) {
+                                        channel.postMessage({
+                                            type: "update-ready",
+                                            tabId: TAB_ID
+                                        });
+                                    }
+                                    scheduleSafeReload();
+                                }
+                            });
+                        });
+                    })
+                    .catch(function (error) {
+                        console.error("Service worker registration failed:", error);
+                    });
+
+                navigator.serviceWorker.addEventListener("controllerchange", function () {
+                    if (!updateAvailable) {
+                        return;
+                    }
+                    showUpdateNotice();
+                    scheduleSafeReload();
+                });
+
+                document.addEventListener("visibilitychange", function () {
+                    publishPeerState();
+                    if (document.visibilityState === "visible") {
+                        checkForUpdate("foreground");
+                        scheduleSafeReload();
+                    }
+                });
+                window.addEventListener("focus", function () {
+                    checkForUpdate("foreground");
+                    scheduleSafeReload();
+                });
+                window.addEventListener("online", function () {
+                    checkForUpdate("connectivity");
+                });
+                window.setInterval(function () {
+                    checkForUpdate("periodic");
+                }, UPDATE_CHECK_INTERVAL_MS);
+            }
+
+            publishPeerState();
+            window.setInterval(publishPeerState, PEER_STATE_INTERVAL_MS);
+        })();
     </script>
 </body>
 </html>

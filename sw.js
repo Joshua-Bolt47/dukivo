@@ -1,5 +1,7 @@
+// Release: bump both values for every app-shell release.
+const DUKIVO_APP_VERSION = "1.0.1";
 const CACHE_PREFIX = "dukivo-app-shell-";
-const CACHE_NAME = CACHE_PREFIX + "v3";
+const CACHE_NAME = CACHE_PREFIX + "v5";
 const APP_SHELL_ASSETS = [
     "./index.html",
     "./dukivo.webmanifest",
@@ -14,6 +16,7 @@ function getScopedUrl(path) {
 }
 
 self.addEventListener("install", function (event) {
+    self.skipWaiting();
     event.waitUntil((async function () {
         try {
             const cache = await caches.open(CACHE_NAME);
@@ -43,6 +46,7 @@ self.addEventListener("activate", function (event) {
             .map(function (cacheName) {
                 return caches.delete(cacheName);
             }));
+        await self.clients.claim();
     })());
 });
 
